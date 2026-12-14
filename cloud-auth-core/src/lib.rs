@@ -12,6 +12,10 @@ pub mod aws;
 pub mod http;
 pub mod oidc;
 
+/// Pure-Rust AWS Signature Version 4 (SigV4) request signer re-exported from
+/// [`cloud_auth_sigv4`].
+pub use cloud_auth_sigv4 as sigv4;
+
 pub use crate::aws::{
     AwsAuthConfig, AwsCredentials, AwsCredentialsBackend, AwsCredentialsClient,
     DEFAULT_AWS_FALLBACK_TTL_SECS, DEFAULT_AWS_MAX_RESPONSE_BYTES,

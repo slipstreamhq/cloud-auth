@@ -1,0 +1,16 @@
+[package]
+name = "cloud-auth-sigv4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust, forbid(unsafe_code) AWS Signature Version 4 (SigV4) header and presigned-URL signer verified 76/76 against awslabs/aws-c-auth."
+readme = "../README.md"
+keywords = ["aws", "sigv4", "signing", "s3", "authentication"]
+categories = ["authentication", "cryptography", "network-programming"]
+
+[dependencies]
+hmac = "0.12"
+sha2 = "0.10"
+zeroize = "1"

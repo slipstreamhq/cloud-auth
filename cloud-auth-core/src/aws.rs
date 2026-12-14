@@ -73,6 +73,23 @@ impl AwsCredentials {
         self.session_token = Some(session_token.into());
         self
     }
+
+    /// Borrows these credentials as a [`cloud_auth_sigv4::SigV4Credentials`] view
+    /// for AWS Signature Version 4 request signing without cloning secrets.
+    #[must_use]
+    pub fn as_sigv4(&self) -> cloud_auth_sigv4::SigV4Credentials<'_> {
+        cloud_auth_sigv4::SigV4Credentials {
+            access_key_id: &self.access_key_id,
+            secret_access_key: &self.secret_access_key,
+            session_token: self.session_token.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&'a AwsCredentials> for cloud_auth_sigv4::SigV4Credentials<'a> {
+    fn from(creds: &'a AwsCredentials) -> Self {
+        creds.as_sigv4()
+    }
 }
 
 impl Drop for AwsCredentials {
@@ -1299,5 +1316,17 @@ mod tests {
         fn assert_send<F: Future + Send>(_: &F) {}
         let fut = AwsCredentialsClient::connect(AwsAuthConfig::imds_v2(), SendHttp);
         assert_send(&fut);
+    }
+
+    #[test]
+    fn aws_credentials_convert_to_sigv4_view() {
+        let creds = AwsCredentials::new("AKIDEXAMPLE", "secret-value").with_session_token("tok");
+        let sigv4 = creds.as_sigv4();
+        let from_sigv4: cloud_auth_sigv4::SigV4Credentials<'_> = (&creds).into();
+        assert_eq!(sigv4.access_key_id, "AKIDEXAMPLE");
+        assert_eq!(sigv4.secret_access_key, "secret-value");
+        assert_eq!(sigv4.session_token, Some("tok"));
+        assert_eq!(from_sigv4.access_key_id, sigv4.access_key_id);
+        assert_eq!(from_sigv4.session_token, sigv4.session_token);
     }
 }

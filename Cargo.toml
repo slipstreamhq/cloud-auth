@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["cloud-auth-core"]
+members = ["cloud-auth-sigv4", "cloud-auth-core"]
 
 [workspace.package]
 version = "0.1.0"
