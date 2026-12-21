@@ -1,15 +1,24 @@
-//! Pure-Rust, runtime-agnostic cloud & identity authentication core
-//! (`#![forbid(unsafe_code)]`, zero async runtime, zero HTTP client crate).
+//! Pure-Rust, runtime-agnostic, `#![no_std]` + `alloc` cloud & identity
+//! authentication core (`#![forbid(unsafe_code)]`, zero async runtime, zero
+//! HTTP client crate).
 //!
 //! Implement [`AuthHttpClient`] once for any HTTP transport (Glommio
-//! `io_uring`, Tokio/`reqwest`, blocking `ureq`, or a deterministic test mock)
-//! to use [`OidcTokenClient`] and [`AwsCredentialsClient`].
+//! `io_uring`, `glommio-metal-net`, Tokio/`reqwest`, blocking `ureq`, or a
+//! deterministic test mock) to use [`OidcTokenClient`] and
+//! [`AwsCredentialsClient`].
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 
+extern crate alloc;
+
+use alloc::{string::String, vec::Vec};
+use core::time::Duration;
+
 pub mod aws;
 pub mod http;
+mod lock;
 pub mod oidc;
 
 /// Pure-Rust AWS Signature Version 4 (SigV4) request signer re-exported from
@@ -17,18 +26,59 @@ pub mod oidc;
 pub use cloud_auth_sigv4 as sigv4;
 
 pub use crate::aws::{
-    AwsAuthConfig, AwsCredentials, AwsCredentialsBackend, AwsCredentialsClient,
-    DEFAULT_AWS_FALLBACK_TTL_SECS, DEFAULT_AWS_MAX_RESPONSE_BYTES,
-    DEFAULT_AWS_MIN_REFRESH_INTERVAL, DEFAULT_AWS_REFRESH_RATIO_PERCENT,
-    DEFAULT_AWS_REQUEST_TIMEOUT, DEFAULT_ECS_ENDPOINT, DEFAULT_IMDS_ENDPOINT,
-    parse_rfc3339_utc_secs,
+    fetch_imds_v2_path, parse_rfc3339_utc_secs, AwsAuthConfig, AwsCredentials,
+    AwsCredentialsBackend, AwsCredentialsClient, DEFAULT_AWS_FALLBACK_TTL_SECS,
+    DEFAULT_AWS_MAX_RESPONSE_BYTES, DEFAULT_AWS_MIN_REFRESH_INTERVAL,
+    DEFAULT_AWS_REFRESH_RATIO_PERCENT, DEFAULT_AWS_REQUEST_TIMEOUT, DEFAULT_ECS_ENDPOINT,
+    DEFAULT_IMDS_ENDPOINT,
 };
 pub use crate::http::{AuthHttpClient, AuthHttpRequest, AuthHttpResponse, HttpMethod};
 pub use crate::oidc::{
-    DEFAULT_OIDC_FALLBACK_TTL_SECS, DEFAULT_OIDC_MAX_RESPONSE_BYTES,
-    DEFAULT_OIDC_MIN_REFRESH_INTERVAL, DEFAULT_OIDC_REFRESH_RATIO_PERCENT,
-    DEFAULT_OIDC_REQUEST_TIMEOUT, OAuthToken, OidcClientAuth, OidcConfig, OidcTokenClient,
+    OAuthToken, OidcClientAuth, OidcConfig, OidcTokenClient, DEFAULT_OIDC_FALLBACK_TTL_SECS,
+    DEFAULT_OIDC_MAX_RESPONSE_BYTES, DEFAULT_OIDC_MIN_REFRESH_INTERVAL,
+    DEFAULT_OIDC_REFRESH_RATIO_PERCENT, DEFAULT_OIDC_REQUEST_TIMEOUT,
 };
+
+/// Monotonic and UTC wall-clock time source used by [`AwsCredentialsClient`]
+/// and [`OidcTokenClient`] for TTL tracking and credential expiration checks.
+///
+/// Under `feature = "std"` (default), [`StdClock`] implements this trait
+/// automatically using `std::time::{Instant, SystemTime}`. On `#![no_std]`
+/// bare-metal targets, implement this trait over your calibrated monotonic and
+/// wall clocks and pass it to `connect_with_clock`.
+pub trait AuthClock: Clone + Send + Sync + 'static {
+    /// Monotonic elapsed duration since an arbitrary fixed boot/process origin.
+    fn monotonic_now(&self) -> Duration;
+
+    /// Current UTC wall-clock timestamp in Unix epoch seconds.
+    fn unix_now_secs(&self) -> u64;
+}
+
+/// Default [`AuthClock`] backed by `std::time::{Instant, SystemTime}`.
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdClock;
+
+#[cfg(feature = "std")]
+impl AuthClock for StdClock {
+    fn monotonic_now(&self) -> Duration {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        let origin = *ORIGIN.get_or_init(Instant::now);
+        Instant::now().saturating_duration_since(origin)
+    }
+
+    fn unix_now_secs(&self) -> u64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}
 
 /// Error returned by cloud authentication configuration, HTTP fetch, or parsing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -45,7 +95,7 @@ pub enum Error {
 }
 
 /// Convenience result alias for [`Error`].
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = core::result::Result<T, Error>;
 
 pub(crate) fn form_urlencode(pairs: &[(&str, &str)]) -> Vec<u8> {
     let mut out = String::new();

@@ -1,8 +1,7 @@
 //! Minimal runtime-agnostic HTTP transport seam for cloud authentication.
 
-use std::fmt;
-use std::future::Future;
-use std::time::Duration;
+use alloc::{string::String, vec::Vec};
+use core::{fmt, future::Future, time::Duration};
 
 use zeroize::Zeroize as _;
 
@@ -44,7 +43,11 @@ impl fmt::Debug for AuthHttpRequest {
             .field("url", &self.url)
             .field(
                 "header_names",
-                &self.headers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+                &self
+                    .headers
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
             )
             .field("body_len", &self.body.as_ref().map(Vec::len))
             .field("timeout", &self.timeout)
@@ -96,19 +99,19 @@ impl AuthHttpResponse {
 }
 
 /// Minimal async HTTP transport trait implemented by runtime adapters
-/// (`glommio-auth`, Tokio/`reqwest`, or deterministic mocks).
+/// (`glommio-auth`, `glommio-metal-net`, Tokio/`reqwest`, or deterministic mocks).
 ///
 /// Implementations MUST disable automatic HTTP redirects (`RedirectPolicy::none`)
 /// and enforce `req.timeout` and `req.max_response_bytes`.
 ///
-/// Intentionally imposes no `Send` bound so `!Send` Glommio `io_uring` clients
-/// and `Send` Tokio clients both implement it cleanly; when a concrete
-/// implementation returns `Send` futures, all `cloud-auth-core` async methods
-/// preserve `Send` automatically.
+/// Intentionally imposes no `Send` bound so `!Send` Glommio `io_uring` /
+/// bare-metal clients and `Send` Tokio clients both implement it cleanly; when
+/// a concrete implementation returns `Send` futures, all `cloud-auth-core`
+/// async methods preserve `Send` automatically.
 pub trait AuthHttpClient {
     /// Sends `req` and returns the raw HTTP status code and body bytes.
     fn send(
         &self,
         req: AuthHttpRequest,
-    ) -> impl Future<Output = std::result::Result<AuthHttpResponse, String>>;
+    ) -> impl Future<Output = core::result::Result<AuthHttpResponse, String>>;
 }

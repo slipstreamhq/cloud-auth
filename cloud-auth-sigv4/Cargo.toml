@@ -10,7 +10,15 @@ readme = "../README.md"
 keywords = ["aws", "sigv4", "signing", "s3", "authentication"]
 categories = ["authentication", "cryptography", "network-programming"]
 
+[features]
+default = ["std"]
+std = ["hmac/std", "sha2/std", "zeroize/std"]
+
 [dependencies]
-hmac = "0.12"
-sha2 = "0.10"
-zeroize = "1"
+hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[[example]]
+name = "aws_sigv4_conformance"
+required-features = ["std"]

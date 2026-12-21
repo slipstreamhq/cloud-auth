@@ -1,17 +1,21 @@
 //! Runtime-agnostic OAuth2 / OIDC (`client_credentials`, RFC 6749 §4.4)
 //! token client, cache, and proactive refresh scheduler.
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use serde::Deserialize;
 use zeroize::Zeroize as _;
 
 use crate::http::{AuthHttpClient, AuthHttpRequest, HttpMethod};
-use crate::{base64_standard, form_urlencode, Error, Result};
+use crate::lock::CacheLock;
+#[cfg(feature = "std")]
+use crate::StdClock;
+use crate::{base64_standard, form_urlencode, AuthClock, Error, Result};
 
 /// Default HTTP request timeout when contacting the OIDC token endpoint.
 pub const DEFAULT_OIDC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -285,20 +289,34 @@ struct OidcTokenResponse {
 
 struct CachedOidcToken {
     token: OAuthToken,
-    expires_at: Instant,
+    expires_at: Duration,
 }
 
 /// Runtime-agnostic OAuth2 / OIDC `client_credentials` token client and cache
-/// parameterized over [`AuthHttpClient`].
+/// parameterized over [`AuthHttpClient`] and [`AuthClock`].
+#[cfg(feature = "std")]
 #[derive(Clone)]
-pub struct OidcTokenClient<H> {
+pub struct OidcTokenClient<H, C = StdClock> {
     config: Arc<OidcConfig>,
     http: H,
-    cache: Arc<RwLock<Option<CachedOidcToken>>>,
+    clock: C,
+    cache: Arc<CacheLock<Option<CachedOidcToken>>>,
     fetches: Arc<AtomicUsize>,
 }
 
-impl<H> fmt::Debug for OidcTokenClient<H> {
+/// Runtime-agnostic OAuth2 / OIDC `client_credentials` token client and cache
+/// parameterized over [`AuthHttpClient`] and [`AuthClock`].
+#[cfg(not(feature = "std"))]
+#[derive(Clone)]
+pub struct OidcTokenClient<H, C> {
+    config: Arc<OidcConfig>,
+    http: H,
+    clock: C,
+    cache: Arc<CacheLock<Option<CachedOidcToken>>>,
+    fetches: Arc<AtomicUsize>,
+}
+
+impl<H, C> fmt::Debug for OidcTokenClient<H, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcTokenClient")
             .field("config", &self.config)
@@ -307,18 +325,32 @@ impl<H> fmt::Debug for OidcTokenClient<H> {
     }
 }
 
-impl<H: AuthHttpClient> OidcTokenClient<H> {
-    /// Creates an [`OidcTokenClient`] backed by `http` and fetches the initial
-    /// bearer token asynchronously.
+#[cfg(feature = "std")]
+impl<H: AuthHttpClient> OidcTokenClient<H, StdClock> {
+    /// Creates an [`OidcTokenClient`] backed by `http` and [`StdClock`] and
+    /// fetches the initial bearer token asynchronously.
     ///
     /// # Errors
     /// Returns [`Error`] if configuration validation or initial fetch fails.
     pub async fn connect(config: OidcConfig, http: H) -> Result<Self> {
+        Self::connect_with_clock(config, http, StdClock).await
+    }
+}
+
+impl<H: AuthHttpClient, C: AuthClock> OidcTokenClient<H, C> {
+    /// Creates an [`OidcTokenClient`] backed by `http` and explicit `clock`
+    /// (works on both `std` and `#![no_std]` bare-metal targets) and fetches
+    /// the initial bearer token asynchronously.
+    ///
+    /// # Errors
+    /// Returns [`Error`] if configuration validation or initial fetch fails.
+    pub async fn connect_with_clock(config: OidcConfig, http: H, clock: C) -> Result<Self> {
         config.validate()?;
         let client = Self {
             config: Arc::new(config),
             http,
-            cache: Arc::new(RwLock::new(None)),
+            clock,
+            cache: Arc::new(CacheLock::new(None)),
             fetches: Arc::new(AtomicUsize::new(0)),
         };
         let _ = client.refresh_now().await?;
@@ -399,7 +431,7 @@ impl<H: AuthHttpClient> OidcTokenClient<H> {
             .unwrap_or(DEFAULT_OIDC_FALLBACK_TTL_SECS)
             .min(86_400 * 30);
         let ttl = Duration::from_secs(ttl_secs);
-        let expires_at = Instant::now() + ttl;
+        let expires_at = self.clock.monotonic_now().saturating_add(ttl);
 
         {
             let mut guard = self
@@ -413,7 +445,7 @@ impl<H: AuthHttpClient> OidcTokenClient<H> {
     }
 }
 
-impl<H> OidcTokenClient<H> {
+impl<H, C: AuthClock> OidcTokenClient<H, C> {
     /// Returns the currently cached bearer token if present and unexpired.
     ///
     /// Lock-fast and non-blocking; refuses expired tokens rather than returning
@@ -429,7 +461,7 @@ impl<H> OidcTokenClient<H> {
         let Some(cached) = guard.as_ref() else {
             return Err(Error::Auth(String::from("OIDC token cache is empty")));
         };
-        if Instant::now() >= cached.expires_at {
+        if self.clock.monotonic_now() >= cached.expires_at {
             return Err(Error::Auth(String::from(
                 "cached OIDC bearer token has expired",
             )));
@@ -440,8 +472,11 @@ impl<H> OidcTokenClient<H> {
     /// Returns a lock-fast thread-safe reader closure (`Fn() -> Result<OAuthToken>`)
     /// referencing only the shared cache (independent of `!Send` HTTP clients).
     #[must_use]
-    pub fn token_reader(&self) -> Arc<dyn Fn() -> std::result::Result<OAuthToken, String> + Send + Sync> {
+    pub fn token_reader(
+        &self,
+    ) -> Arc<dyn Fn() -> core::result::Result<OAuthToken, String> + Send + Sync> {
         let cache = Arc::clone(&self.cache);
+        let clock = self.clock.clone();
         Arc::new(move || {
             let guard = cache
                 .read()
@@ -449,7 +484,7 @@ impl<H> OidcTokenClient<H> {
             let Some(cached) = guard.as_ref() else {
                 return Err(String::from("OIDC token cache is empty"));
             };
-            if Instant::now() >= cached.expires_at {
+            if clock.monotonic_now() >= cached.expires_at {
                 return Err(String::from("cached OIDC bearer token has expired"));
             }
             Ok(cached.token.clone())
@@ -471,20 +506,15 @@ impl<H> OidcTokenClient<H> {
             let secs = (1u64 << shift).min(30);
             return Duration::from_secs(secs);
         }
+        let now = self.clock.monotonic_now();
         let remaining = self
             .cache
             .read()
             .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|c| c.expires_at.saturating_duration_since(Instant::now()))
-            })
+            .and_then(|g| g.as_ref().map(|c| c.expires_at.saturating_sub(now)))
             .unwrap_or(Duration::from_secs(DEFAULT_OIDC_FALLBACK_TTL_SECS));
         let ratio = u64::from(self.config.refresh_ratio_percent);
-        let scaled_ms = remaining
-            .as_millis()
-            .saturating_mul(u128::from(ratio))
-            / 100;
+        let scaled_ms = remaining.as_millis().saturating_mul(u128::from(ratio)) / 100;
         let target = Duration::from_millis(u64::try_from(scaled_ms).unwrap_or(u64::MAX));
         target.max(self.config.min_refresh_interval)
     }
@@ -506,17 +536,32 @@ fn validate_bearer_token(token: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::http::AuthHttpResponse;
-    use std::future::Future;
-    use std::sync::Mutex;
+    use alloc::string::ToString;
+    use core::future::Future;
+
+    #[derive(Clone)]
+    struct MockClock;
+
+    impl AuthClock for MockClock {
+        fn monotonic_now(&self) -> Duration {
+            Duration::from_secs(0)
+        }
+        fn unix_now_secs(&self) -> u64 {
+            1_766_000_000
+        }
+    }
 
     #[derive(Clone)]
     struct MockHttp<F>(Arc<F>);
 
     impl<F> AuthHttpClient for MockHttp<F>
     where
-        F: Fn(AuthHttpRequest) -> std::result::Result<AuthHttpResponse, String>,
+        F: Fn(AuthHttpRequest) -> core::result::Result<AuthHttpResponse, String>,
     {
-        async fn send(&self, req: AuthHttpRequest) -> std::result::Result<AuthHttpResponse, String> {
+        async fn send(
+            &self,
+            req: AuthHttpRequest,
+        ) -> core::result::Result<AuthHttpResponse, String> {
             (self.0)(req)
         }
     }
@@ -532,7 +577,7 @@ mod tests {
 
     #[test]
     fn oidc_basic_form_auth_error_and_malformed_token_handling() {
-        let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let seen = Arc::new(CacheLock::new(Vec::<(String, Option<String>)>::new()));
         let seen_cb = Arc::clone(&seen);
         let http = MockHttp(Arc::new(move |req: AuthHttpRequest| {
             let auth = req
@@ -541,7 +586,7 @@ mod tests {
                 .find(|(k, _)| k == "authorization")
                 .map(|(_, v)| v.clone());
             let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[])).into_owned();
-            seen_cb.lock().expect("lock").push((body.clone(), auth));
+            seen_cb.write().expect("lock").push((body.clone(), auth));
             if body.contains("client_secret=bad") {
                 return Ok(AuthHttpResponse {
                     status: 401,
@@ -564,8 +609,12 @@ mod tests {
             .with_scope("kafka")
             .with_audience("urn:kafka")
             .with_extension("logicalCluster", "lkc-7");
-        let client = futures_lite::future::block_on(OidcTokenClient::connect(cfg, http.clone()))
-            .expect("initial OIDC fetch");
+        let client = futures_lite::future::block_on(OidcTokenClient::connect_with_clock(
+            cfg,
+            http.clone(),
+            MockClock,
+        ))
+        .expect("initial OIDC fetch");
         assert_eq!(client.token_fetches(), 1);
         let tok = client.current_token().expect("cached token");
         assert_eq!(tok.access_token, "tok-v1");
@@ -574,23 +623,32 @@ mod tests {
             Some("lkc-7")
         );
 
-        let reqs = seen.lock().expect("lock");
+        let reqs = seen.read().expect("lock");
         assert!(reqs[0].0.contains("grant_type=client_credentials"));
         assert!(reqs[0].0.contains("scope=kafka"));
         assert!(reqs[0].0.contains("audience=urn%3Akafka"));
-        assert!(reqs[0].1.as_deref().is_some_and(|a| a.starts_with("Basic ")));
+        assert!(reqs[0]
+            .1
+            .as_deref()
+            .is_some_and(|a| a.starts_with("Basic ")));
         drop(reqs);
 
         let bad_cfg = OidcConfig::new("https://idp.example.com/token", "c1", "bad")
             .with_auth_method(OidcClientAuth::FormBody);
-        let err1 = futures_lite::future::block_on(OidcTokenClient::connect(bad_cfg, http.clone()))
-            .expect_err("401 must fail");
+        let err1 = futures_lite::future::block_on(OidcTokenClient::connect_with_clock(
+            bad_cfg,
+            http.clone(),
+            MockClock,
+        ))
+        .expect_err("401 must fail");
         assert!(err1.to_string().contains("401"));
 
         let space_cfg = OidcConfig::new("https://idp.example.com/token", "c1", "space")
             .with_auth_method(OidcClientAuth::FormBody);
-        let err2 = futures_lite::future::block_on(OidcTokenClient::connect(space_cfg, http))
-            .expect_err("whitespace token must fail");
+        let err2 = futures_lite::future::block_on(OidcTokenClient::connect_with_clock(
+            space_cfg, http, MockClock,
+        ))
+        .expect_err("whitespace token must fail");
         assert!(matches!(err2, Error::Auth(_)));
     }
 
@@ -598,13 +656,16 @@ mod tests {
     fn oidc_futures_preserve_send_when_http_is_send() {
         struct SendHttp;
         impl AuthHttpClient for SendHttp {
-            async fn send(&self, _req: AuthHttpRequest) -> std::result::Result<AuthHttpResponse, String> {
+            async fn send(
+                &self,
+                _req: AuthHttpRequest,
+            ) -> core::result::Result<AuthHttpResponse, String> {
                 Err(String::from("unused"))
             }
         }
         fn assert_send<F: Future + Send>(_: &F) {}
         let cfg = OidcConfig::new("https://idp.example.com/token", "id", "sec");
-        let fut = OidcTokenClient::connect(cfg, SendHttp);
+        let fut = OidcTokenClient::connect_with_clock(cfg, SendHttp, MockClock);
         assert_send(&fut);
     }
 }

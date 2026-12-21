@@ -5,18 +5,26 @@
 //! - EKS IRSA Web Identity (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` via STS XML)
 //! - EC2 IMDSv2 (`PUT /latest/api/token` + role name path-traversal check — never IMDSv1)
 
-use std::env;
-use std::fmt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use alloc::{borrow::ToOwned, format, string::String, sync::Arc, vec, vec::Vec};
+use core::{
+    fmt,
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+#[cfg(feature = "std")]
+use std::{env, path::PathBuf};
 
 use serde::Deserialize;
 use zeroize::Zeroize as _;
 
+#[cfg(feature = "std")]
+use crate::form_urlencode;
 use crate::http::{AuthHttpClient, AuthHttpRequest, HttpMethod};
-use crate::{form_urlencode, Error, Result};
+use crate::lock::CacheLock;
+#[cfg(feature = "std")]
+use crate::StdClock;
+use crate::{AuthClock, Error, Result};
 
 /// Default HTTP request timeout for AWS metadata / STS endpoints (5 seconds).
 pub const DEFAULT_AWS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,6 +48,7 @@ pub const DEFAULT_IMDS_ENDPOINT: &str = "http://169.254.169.254";
 pub const DEFAULT_ECS_ENDPOINT: &str = "http://169.254.170.2";
 
 const IMDS_TOKEN_TTL_SECS: &str = "21600";
+#[cfg(feature = "std")]
 const MAX_TOKEN_FILE_BYTES: usize = 64 * 1024;
 
 /// Static or temporary AWS STS / IMDS credentials.
@@ -113,6 +122,7 @@ impl fmt::Debug for AwsCredentials {
 
 /// How AWS temporary or static credentials are obtained by [`AwsCredentialsClient`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum AwsCredentialsBackend {
     /// Static AWS credentials (never refreshed over HTTP).
     Static(AwsCredentials),
@@ -131,6 +141,7 @@ pub enum AwsCredentialsBackend {
         auth_token: Option<String>,
     },
     /// EKS Pod Identity / custom container credentials full URI.
+    #[cfg(feature = "std")]
     ContainerFull {
         /// Full credentials URI (`https://`, loopback, or `169.254.170.23` / `[fd00:ec2::23]`).
         full_uri: String,
@@ -140,6 +151,7 @@ pub enum AwsCredentialsBackend {
         auth_token: Option<String>,
     },
     /// EKS IRSA / OIDC federation via STS `AssumeRoleWithWebIdentity`.
+    #[cfg(feature = "std")]
     WebIdentity {
         /// AWS IAM Role ARN (`arn:aws:iam::...`).
         role_arn: String,
@@ -170,6 +182,7 @@ impl fmt::Debug for AwsCredentialsBackend {
                 .field("relative_uri", relative_uri)
                 .field("has_auth_token", &auth_token.is_some())
                 .finish(),
+            #[cfg(feature = "std")]
             Self::ContainerFull {
                 full_uri,
                 auth_token_file,
@@ -180,6 +193,7 @@ impl fmt::Debug for AwsCredentialsBackend {
                 .field("auth_token_file", auth_token_file)
                 .field("has_auth_token", &auth_token.is_some())
                 .finish(),
+            #[cfg(feature = "std")]
             Self::WebIdentity {
                 role_arn,
                 token_file,
@@ -199,12 +213,20 @@ impl fmt::Debug for AwsCredentialsBackend {
 impl Drop for AwsCredentialsBackend {
     fn drop(&mut self) {
         match self {
-            Self::EcsRelative { auth_token, .. } | Self::ContainerFull { auth_token, .. } => {
+            Self::EcsRelative { auth_token, .. } => {
                 if let Some(tok) = auth_token.as_mut() {
                     tok.zeroize();
                 }
             }
-            Self::Static(_) | Self::ImdsV2 { .. } | Self::WebIdentity { .. } => {}
+            #[cfg(feature = "std")]
+            Self::ContainerFull { auth_token, .. } => {
+                if let Some(tok) = auth_token.as_mut() {
+                    tok.zeroize();
+                }
+            }
+            Self::Static(_) | Self::ImdsV2 { .. } => {}
+            #[cfg(feature = "std")]
+            Self::WebIdentity { .. } => {}
         }
     }
 }
@@ -250,6 +272,7 @@ impl AwsAuthConfig {
     /// # Errors
     /// Returns [`Error::InvalidConfig`] if no credential source is configured
     /// and EC2 IMDS is disabled.
+    #[cfg(feature = "std")]
     pub fn from_env(region: Option<&str>) -> Result<Self> {
         let backend = detect_backend_from_env(region)?;
         Ok(Self::new(backend))
@@ -371,9 +394,11 @@ impl AwsAuthConfig {
                     )));
                 }
             }
+            #[cfg(feature = "std")]
             AwsCredentialsBackend::ContainerFull { full_uri, .. } => {
                 validate_container_full_uri(full_uri, self.allow_insecure_http)?;
             }
+            #[cfg(feature = "std")]
             AwsCredentialsBackend::WebIdentity {
                 role_arn,
                 sts_endpoint,
@@ -399,10 +424,12 @@ impl AwsAuthConfig {
     }
 }
 
+#[cfg(feature = "std")]
 fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+#[cfg(feature = "std")]
 fn detect_backend_from_env(region_hint: Option<&str>) -> Result<AwsCredentialsBackend> {
     if let (Some(ak), Some(sk)) = (
         non_empty_env("AWS_ACCESS_KEY_ID"),
@@ -471,6 +498,7 @@ fn detect_backend_from_env(region_hint: Option<&str>) -> Result<AwsCredentialsBa
     Ok(AwsCredentialsBackend::ImdsV2 { endpoint })
 }
 
+#[cfg(feature = "std")]
 fn validate_container_full_uri(uri: &str, allow_insecure_http: bool) -> Result<()> {
     let lower = uri.to_ascii_lowercase();
     if lower.starts_with("https://") {
@@ -518,20 +546,115 @@ struct AwsJsonCredentialsResponse {
 
 struct CachedAwsCredentials {
     creds: AwsCredentials,
-    expires_at: Option<Instant>,
+    expires_at: Option<Duration>,
+}
+
+/// Fetches an arbitrary EC2 IMDSv2 path (for example `"/latest/user-data"` or
+/// `"/latest/meta-data/placement/availability-zone"`) using a short-lived
+/// IMDSv2 session token (`PUT /latest/api/token`).
+///
+/// Works on both `std` and `#![no_std]` bare-metal targets.
+///
+/// # Errors
+/// Returns [`Error::InvalidConfig`] if `path` does not start with `'/'` or
+/// contains CR/LF, or [`Error::Http`] / [`Error::Auth`] on IMDSv2 failure.
+pub async fn fetch_imds_v2_path<H: AuthHttpClient>(
+    http: &H,
+    endpoint: &str,
+    path: &str,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>> {
+    if !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
+        return Err(Error::InvalidConfig(String::from(
+            "IMDSv2 path must start with '/' and contain no CR/LF",
+        )));
+    }
+    let base = endpoint.trim_end_matches('/');
+    let mut imds_token = fetch_imds_v2_token(http, base, timeout, max_response_bytes).await?;
+    let resp = http
+        .send(AuthHttpRequest {
+            method: HttpMethod::Get,
+            url: format!("{base}{path}"),
+            headers: vec![(String::from("x-aws-ec2-metadata-token"), imds_token.clone())],
+            body: None,
+            timeout,
+            max_response_bytes,
+        })
+        .await;
+    imds_token.zeroize();
+    let resp = resp.map_err(|err| Error::Http(format!("EC2 IMDSv2 GET {path} failed: {err}")))?;
+    if !resp.is_success() {
+        return Err(Error::Http(format!(
+            "EC2 IMDSv2 GET {path} returned HTTP {}",
+            resp.status
+        )));
+    }
+    Ok(resp.body.clone())
+}
+
+async fn fetch_imds_v2_token<H: AuthHttpClient>(
+    http: &H,
+    base: &str,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> Result<String> {
+    let token_resp = http
+        .send(AuthHttpRequest {
+            method: HttpMethod::Put,
+            url: format!("{base}/latest/api/token"),
+            headers: vec![(
+                String::from("x-aws-ec2-metadata-token-ttl-seconds"),
+                String::from(IMDS_TOKEN_TTL_SECS),
+            )],
+            body: None,
+            timeout,
+            max_response_bytes,
+        })
+        .await
+        .map_err(|err| Error::Http(format!("EC2 IMDSv2 token request failed: {err}")))?;
+
+    if !token_resp.is_success() {
+        return Err(Error::Http(format!(
+            "EC2 IMDSv2 token endpoint returned HTTP {}",
+            token_resp.status
+        )));
+    }
+    let mut imds_token = String::from_utf8_lossy(&token_resp.body).trim().to_owned();
+    if imds_token.is_empty() || imds_token.contains('\r') || imds_token.contains('\n') {
+        imds_token.zeroize();
+        return Err(Error::Auth(String::from(
+            "EC2 IMDSv2 returned empty or malformed session token",
+        )));
+    }
+    Ok(imds_token)
 }
 
 /// Runtime-agnostic AWS credential fetcher, cache, and proactive refresh
-/// scheduler parameterized over [`AuthHttpClient`].
+/// scheduler parameterized over [`AuthHttpClient`] and [`AuthClock`].
+#[cfg(feature = "std")]
 #[derive(Clone)]
-pub struct AwsCredentialsClient<H> {
+pub struct AwsCredentialsClient<H, C = StdClock> {
     config: Arc<AwsAuthConfig>,
     http: H,
-    cache: Arc<RwLock<Option<CachedAwsCredentials>>>,
+    clock: C,
+    cache: Arc<CacheLock<Option<CachedAwsCredentials>>>,
     fetches: Arc<AtomicUsize>,
 }
 
-impl<H> fmt::Debug for AwsCredentialsClient<H> {
+/// Runtime-agnostic AWS credential fetcher, cache, and proactive refresh
+/// scheduler parameterized over [`AuthHttpClient`] and [`AuthClock`].
+#[cfg(not(feature = "std"))]
+#[derive(Clone)]
+pub struct AwsCredentialsClient<H, C> {
+    config: Arc<AwsAuthConfig>,
+    http: H,
+    clock: C,
+    cache: Arc<CacheLock<Option<CachedAwsCredentials>>>,
+    fetches: Arc<AtomicUsize>,
+}
+
+impl<H, C> fmt::Debug for AwsCredentialsClient<H, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AwsCredentialsClient")
             .field("config", &self.config)
@@ -540,18 +663,32 @@ impl<H> fmt::Debug for AwsCredentialsClient<H> {
     }
 }
 
-impl<H: AuthHttpClient> AwsCredentialsClient<H> {
-    /// Creates an [`AwsCredentialsClient`] backed by `http` and performs the
-    /// initial credential fetch asynchronously.
+#[cfg(feature = "std")]
+impl<H: AuthHttpClient> AwsCredentialsClient<H, StdClock> {
+    /// Creates an [`AwsCredentialsClient`] backed by `http` and [`StdClock`]
+    /// and performs the initial credential fetch asynchronously.
     ///
     /// # Errors
     /// Returns [`Error`] if configuration validation or initial retrieval fails.
     pub async fn connect(config: AwsAuthConfig, http: H) -> Result<Self> {
+        Self::connect_with_clock(config, http, StdClock).await
+    }
+}
+
+impl<H: AuthHttpClient, C: AuthClock> AwsCredentialsClient<H, C> {
+    /// Creates an [`AwsCredentialsClient`] backed by `http` and explicit
+    /// `clock` (works on both `std` and `#![no_std]` bare-metal targets) and
+    /// performs the initial credential fetch asynchronously.
+    ///
+    /// # Errors
+    /// Returns [`Error`] if configuration validation or initial retrieval fails.
+    pub async fn connect_with_clock(config: AwsAuthConfig, http: H, clock: C) -> Result<Self> {
         config.validate()?;
         let client = Self {
             config: Arc::new(config),
             http,
-            cache: Arc::new(RwLock::new(None)),
+            clock,
+            cache: Arc::new(CacheLock::new(None)),
             fetches: Arc::new(AtomicUsize::new(0)),
         };
         let _ = client.refresh_now().await?;
@@ -577,6 +714,7 @@ impl<H: AuthHttpClient> AwsCredentialsClient<H> {
                 self.fetch_container_json(&url, auth_token.as_deref())
                     .await?
             }
+            #[cfg(feature = "std")]
             AwsCredentialsBackend::ContainerFull {
                 full_uri,
                 auth_token_file,
@@ -597,6 +735,7 @@ impl<H: AuthHttpClient> AwsCredentialsClient<H> {
                 }
                 res?
             }
+            #[cfg(feature = "std")]
             AwsCredentialsBackend::WebIdentity {
                 role_arn,
                 token_file,
@@ -608,7 +747,7 @@ impl<H: AuthHttpClient> AwsCredentialsClient<H> {
             }
         };
 
-        let expires_at = ttl.map(|d| Instant::now() + d);
+        let expires_at = ttl.map(|d| self.clock.monotonic_now().saturating_add(d));
         {
             let mut guard = self
                 .cache
@@ -622,45 +761,20 @@ impl<H: AuthHttpClient> AwsCredentialsClient<H> {
 
     async fn fetch_imds_v2(&self, endpoint: &str) -> Result<(AwsCredentials, Option<Duration>)> {
         let base = endpoint.trim_end_matches('/');
-        let token_resp = self
-            .http
-            .send(AuthHttpRequest {
-                method: HttpMethod::Put,
-                url: format!("{base}/latest/api/token"),
-                headers: vec![(
-                    String::from("x-aws-ec2-metadata-token-ttl-seconds"),
-                    String::from(IMDS_TOKEN_TTL_SECS),
-                )],
-                body: None,
-                timeout: self.config.request_timeout,
-                max_response_bytes: self.config.max_response_bytes,
-            })
-            .await
-            .map_err(|err| Error::Http(format!("EC2 IMDSv2 token request failed: {err}")))?;
-
-        if !token_resp.is_success() {
-            return Err(Error::Http(format!(
-                "EC2 IMDSv2 token endpoint returned HTTP {}",
-                token_resp.status
-            )));
-        }
-        let mut imds_token = String::from_utf8_lossy(&token_resp.body).trim().to_owned();
-        if imds_token.is_empty() || imds_token.contains('\r') || imds_token.contains('\n') {
-            imds_token.zeroize();
-            return Err(Error::Auth(String::from(
-                "EC2 IMDSv2 returned empty or malformed session token",
-            )));
-        }
+        let mut imds_token = fetch_imds_v2_token(
+            &self.http,
+            base,
+            self.config.request_timeout,
+            self.config.max_response_bytes,
+        )
+        .await?;
 
         let role_resp = self
             .http
             .send(AuthHttpRequest {
                 method: HttpMethod::Get,
                 url: format!("{base}/latest/meta-data/iam/security-credentials/"),
-                headers: vec![(
-                    String::from("x-aws-ec2-metadata-token"),
-                    imds_token.clone(),
-                )],
+                headers: vec![(String::from("x-aws-ec2-metadata-token"), imds_token.clone())],
                 body: None,
                 timeout: self.config.request_timeout,
                 max_response_bytes: self.config.max_response_bytes,
@@ -700,10 +814,7 @@ impl<H: AuthHttpClient> AwsCredentialsClient<H> {
             .send(AuthHttpRequest {
                 method: HttpMethod::Get,
                 url: format!("{base}/latest/meta-data/iam/security-credentials/{role_name}"),
-                headers: vec![(
-                    String::from("x-aws-ec2-metadata-token"),
-                    imds_token.clone(),
-                )],
+                headers: vec![(String::from("x-aws-ec2-metadata-token"), imds_token.clone())],
                 body: None,
                 timeout: self.config.request_timeout,
                 max_response_bytes: self.config.max_response_bytes,
@@ -732,6 +843,7 @@ impl<H: AuthHttpClient> AwsCredentialsClient<H> {
             parsed.secret_access_key,
             parsed.token,
             parsed.expiration.as_deref(),
+            self.clock.unix_now_secs(),
         )
     }
 
@@ -766,16 +878,22 @@ impl<H: AuthHttpClient> AwsCredentialsClient<H> {
                 resp.status
             )));
         }
-        let parsed: AwsJsonCredentialsResponse = serde_json::from_slice(&resp.body)
-            .map_err(|err| Error::Auth(format!("AWS container credentials JSON decode failed: {err}")))?;
+        let parsed: AwsJsonCredentialsResponse =
+            serde_json::from_slice(&resp.body).map_err(|err| {
+                Error::Auth(format!(
+                    "AWS container credentials JSON decode failed: {err}"
+                ))
+            })?;
         build_creds_with_ttl(
             parsed.access_key_id,
             parsed.secret_access_key,
             parsed.token,
             parsed.expiration.as_deref(),
+            self.clock.unix_now_secs(),
         )
     }
 
+    #[cfg(feature = "std")]
     async fn fetch_web_identity_sts(
         &self,
         sts_endpoint: &str,
@@ -830,11 +948,12 @@ impl<H: AuthHttpClient> AwsCredentialsClient<H> {
         let access_key_id = extract_xml_tag(&creds_block, "AccessKeyId").ok_or_else(|| {
             Error::Auth(String::from("AWS STS XML response missing <AccessKeyId>"))
         })?;
-        let secret_access_key = extract_xml_tag(&creds_block, "SecretAccessKey").ok_or_else(|| {
-            Error::Auth(String::from(
-                "AWS STS XML response missing <SecretAccessKey>",
-            ))
-        })?;
+        let secret_access_key =
+            extract_xml_tag(&creds_block, "SecretAccessKey").ok_or_else(|| {
+                Error::Auth(String::from(
+                    "AWS STS XML response missing <SecretAccessKey>",
+                ))
+            })?;
         let session_token = extract_xml_tag(&creds_block, "SessionToken");
         let expiration = extract_xml_tag(&creds_block, "Expiration");
         build_creds_with_ttl(
@@ -842,11 +961,12 @@ impl<H: AuthHttpClient> AwsCredentialsClient<H> {
             secret_access_key,
             session_token,
             expiration.as_deref(),
+            self.clock.unix_now_secs(),
         )
     }
 }
 
-impl<H> AwsCredentialsClient<H> {
+impl<H, C: AuthClock> AwsCredentialsClient<H, C> {
     /// Returns `true` if backed by non-expiring static credentials.
     #[must_use]
     pub fn is_static(&self) -> bool {
@@ -866,7 +986,7 @@ impl<H> AwsCredentialsClient<H> {
             return Err(Error::Auth(String::from("AWS credential cache is empty")));
         };
         if let Some(exp) = cached.expires_at {
-            if Instant::now() >= exp {
+            if self.clock.monotonic_now() >= exp {
                 return Err(Error::Auth(String::from(
                     "cached AWS temporary credentials have expired",
                 )));
@@ -880,8 +1000,9 @@ impl<H> AwsCredentialsClient<H> {
     #[must_use]
     pub fn credentials_reader(
         &self,
-    ) -> Arc<dyn Fn() -> std::result::Result<AwsCredentials, String> + Send + Sync> {
+    ) -> Arc<dyn Fn() -> core::result::Result<AwsCredentials, String> + Send + Sync> {
         let cache = Arc::clone(&self.cache);
+        let clock = self.clock.clone();
         Arc::new(move || {
             let guard = cache
                 .read()
@@ -890,7 +1011,7 @@ impl<H> AwsCredentialsClient<H> {
                 return Err(String::from("AWS credential cache is empty"));
             };
             if let Some(exp) = cached.expires_at {
-                if Instant::now() >= exp {
+                if clock.monotonic_now() >= exp {
                     return Err(String::from(
                         "cached AWS temporary credentials have expired",
                     ));
@@ -915,27 +1036,24 @@ impl<H> AwsCredentialsClient<H> {
             let secs = (1u64 << shift).min(30);
             return Duration::from_secs(secs);
         }
+        let now = self.clock.monotonic_now();
         let remaining = self
             .cache
             .read()
             .ok()
             .and_then(|g| {
-                g.as_ref().and_then(|c| {
-                    c.expires_at
-                        .map(|e| e.saturating_duration_since(Instant::now()))
-                })
+                g.as_ref()
+                    .and_then(|c| c.expires_at.map(|e| e.saturating_sub(now)))
             })
             .unwrap_or(Duration::from_secs(DEFAULT_AWS_FALLBACK_TTL_SECS));
         let ratio = u64::from(self.config.refresh_ratio_percent);
-        let scaled_ms = remaining
-            .as_millis()
-            .saturating_mul(u128::from(ratio))
-            / 100;
+        let scaled_ms = remaining.as_millis().saturating_mul(u128::from(ratio)) / 100;
         let target = Duration::from_millis(u64::try_from(scaled_ms).unwrap_or(u64::MAX));
         target.max(self.config.min_refresh_interval)
     }
 }
 
+#[cfg(feature = "std")]
 fn read_bounded_token_file(path: &PathBuf, label: &str) -> Result<String> {
     let meta = std::fs::metadata(path).map_err(|err| {
         Error::Auth(format!(
@@ -971,8 +1089,7 @@ fn is_safe_imds_role_name(role: &str) -> bool {
         && role.len() <= 256
         && !role.contains("..")
         && role.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'+' | b'=' | b',' | b'.' | b'@' | b'_' | b'-')
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'=' | b',' | b'.' | b'@' | b'_' | b'-')
         })
 }
 
@@ -981,6 +1098,7 @@ fn build_creds_with_ttl(
     secret_access_key: String,
     session_token: Option<String>,
     expiration: Option<&str>,
+    now_unix: u64,
 ) -> Result<(AwsCredentials, Option<Duration>)> {
     if access_key_id.is_empty() || secret_access_key.is_empty() {
         return Err(Error::Auth(String::from(
@@ -994,10 +1112,6 @@ fn build_creds_with_ttl(
 
     let ttl = if let Some(exp_str) = expiration.map(str::trim).filter(|s| !s.is_empty()) {
         let exp_unix = parse_rfc3339_utc_secs(exp_str)?;
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         if exp_unix <= now_unix {
             return Err(Error::Auth(format!(
                 "AWS credential response is already expired (Expiration={exp_str})"
@@ -1011,6 +1125,7 @@ fn build_creds_with_ttl(
     Ok((creds, ttl))
 }
 
+#[cfg(feature = "std")]
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -1020,6 +1135,7 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     Some(unescape_xml(&tail[..end]))
 }
 
+#[cfg(feature = "std")]
 fn unescape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -1070,7 +1186,7 @@ pub fn parse_rfc3339_utc_secs(s: &str) -> Result<u64> {
             "invalid RFC 3339 AWS Expiration timestamp: {s:?}"
         )));
     }
-    let parse_u32 = |range: std::ops::Range<usize>| -> Result<u32> {
+    let parse_u32 = |range: Range<usize>| -> Result<u32> {
         s.get(range)
             .and_then(|part| part.parse::<u32>().ok())
             .ok_or_else(|| Error::Auth(format!("invalid numeric field in Expiration: {s:?}")))
@@ -1109,34 +1225,32 @@ pub fn parse_rfc3339_utc_secs(s: &str) -> Result<u64> {
     }
 
     let tz = &s[idx..];
-    let tz_offset_secs: i64 = if tz == "Z" || tz == "z" {
-        0
-    } else if tz.len() == 6
-        && (tz.starts_with('+') || tz.starts_with('-'))
-        && tz.as_bytes()[3] == b':'
-    {
-        let sign: i64 = if tz.starts_with('+') { 1 } else { -1 };
-        let tz_h = i64::from(
-            tz[1..3]
-                .parse::<u32>()
-                .map_err(|_| Error::Auth(format!("invalid timezone hour in Expiration: {s:?}")))?,
-        );
-        let tz_m = i64::from(
-            tz[4..6]
-                .parse::<u32>()
-                .map_err(|_| Error::Auth(format!("invalid timezone minute in Expiration: {s:?}")))?,
-        );
-        if tz_h > 23 || tz_m > 59 {
+    let tz_offset_secs: i64 =
+        if tz == "Z" || tz == "z" {
+            0
+        } else if tz.len() == 6
+            && (tz.starts_with('+') || tz.starts_with('-'))
+            && tz.as_bytes()[3] == b':'
+        {
+            let sign: i64 = if tz.starts_with('+') { 1 } else { -1 };
+            let tz_h =
+                i64::from(tz[1..3].parse::<u32>().map_err(|_| {
+                    Error::Auth(format!("invalid timezone hour in Expiration: {s:?}"))
+                })?);
+            let tz_m = i64::from(tz[4..6].parse::<u32>().map_err(|_| {
+                Error::Auth(format!("invalid timezone minute in Expiration: {s:?}"))
+            })?);
+            if tz_h > 23 || tz_m > 59 {
+                return Err(Error::Auth(format!(
+                    "out-of-range timezone offset in Expiration: {s:?}"
+                )));
+            }
+            sign * (tz_h * 3600 + tz_m * 60)
+        } else {
             return Err(Error::Auth(format!(
-                "out-of-range timezone offset in Expiration: {s:?}"
+                "missing or invalid timezone suffix in Expiration: {s:?}"
             )));
-        }
-        sign * (tz_h * 3600 + tz_m * 60)
-    } else {
-        return Err(Error::Auth(format!(
-            "missing or invalid timezone suffix in Expiration: {s:?}"
-        )));
-    };
+        };
 
     let days = days_from_civil(year, month, day);
     let secs = days
@@ -1167,22 +1281,57 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 mod tests {
     use super::*;
     use crate::http::AuthHttpResponse;
-    use std::future::Future;
-    use std::sync::Mutex;
+    use core::future::Future;
+    use core::sync::atomic::AtomicU64;
 
     #[derive(Clone)]
     struct MockHttp<F>(Arc<F>);
 
     impl<F> AuthHttpClient for MockHttp<F>
     where
-        F: Fn(AuthHttpRequest) -> std::result::Result<AuthHttpResponse, String>,
+        F: Fn(AuthHttpRequest) -> core::result::Result<AuthHttpResponse, String>,
     {
-        async fn send(&self, req: AuthHttpRequest) -> std::result::Result<AuthHttpResponse, String> {
+        async fn send(
+            &self,
+            req: AuthHttpRequest,
+        ) -> core::result::Result<AuthHttpResponse, String> {
             (self.0)(req)
         }
     }
 
+    #[derive(Clone)]
+    struct MockClock {
+        mono_secs: Arc<AtomicU64>,
+        unix_secs: Arc<AtomicU64>,
+    }
+
+    impl MockClock {
+        fn new(unix_secs: u64) -> Self {
+            Self {
+                mono_secs: Arc::new(AtomicU64::new(0)),
+                unix_secs: Arc::new(AtomicU64::new(unix_secs)),
+            }
+        }
+
+        fn advance(&self, secs: u64) {
+            self.mono_secs.fetch_add(secs, Ordering::SeqCst);
+            self.unix_secs.fetch_add(secs, Ordering::SeqCst);
+        }
+    }
+
+    impl AuthClock for MockClock {
+        fn monotonic_now(&self) -> Duration {
+            Duration::from_secs(self.mono_secs.load(Ordering::SeqCst))
+        }
+
+        fn unix_now_secs(&self) -> u64 {
+            self.unix_secs.load(Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(feature = "std")]
     fn future_rfc3339(offset_secs: u64) -> String {
+        use std::time::{SystemTime, UNIX_EPOCH};
         let target = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
@@ -1235,7 +1384,89 @@ mod tests {
     }
 
     #[test]
+    fn no_std_imds_v2_credentials_expiry_and_user_data_work() {
+        // 2026-12-21T12:00:00Z
+        let now_unix = parse_rfc3339_utc_secs("2026-12-21T12:00:00Z").unwrap();
+        let clock = MockClock::new(now_unix);
+        let http = MockHttp(Arc::new(move |req: AuthHttpRequest| {
+            if req.method == HttpMethod::Put && req.url.ends_with("/latest/api/token") {
+                return Ok(AuthHttpResponse {
+                    status: 200,
+                    body: b"imds-tok-123".to_vec(),
+                });
+            }
+            let has_tok = req
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-aws-ec2-metadata-token" && v == "imds-tok-123");
+            assert!(has_tok, "IMDSv2 token header missing on {}", req.url);
+            if req
+                .url
+                .ends_with("/latest/meta-data/iam/security-credentials/")
+            {
+                return Ok(AuthHttpResponse {
+                    status: 200,
+                    body: b"glommio-metal-role\n".to_vec(),
+                });
+            }
+            if req
+                .url
+                .ends_with("/latest/meta-data/iam/security-credentials/glommio-metal-role")
+            {
+                return Ok(AuthHttpResponse {
+                    status: 200,
+                    body: br#"{"Code":"Success","AccessKeyId":"ASIAIMDS123","SecretAccessKey":"imds-secret","Token":"sts-tok","Expiration":"2026-12-21T12:05:00Z"}"#.to_vec(),
+                });
+            }
+            if req.url.ends_with("/latest/user-data") {
+                return Ok(AuthHttpResponse {
+                    status: 200,
+                    body: b"node_id=1,peers=10.0.0.1,10.0.0.2,10.0.0.3".to_vec(),
+                });
+            }
+            Ok(AuthHttpResponse {
+                status: 404,
+                body: Vec::new(),
+            })
+        }));
+
+        let client = futures_lite::future::block_on(AwsCredentialsClient::connect_with_clock(
+            AwsAuthConfig::imds_v2(),
+            http.clone(),
+            clock.clone(),
+        ))
+        .expect("IMDSv2 connect_with_clock");
+        assert_eq!(client.credential_fetches(), 1);
+        let creds = client.current_credentials().expect("cached creds");
+        assert_eq!(creds.access_key_id, "ASIAIMDS123");
+        assert_eq!(creds.secret_access_key, "imds-secret");
+        assert_eq!(creds.session_token.as_deref(), Some("sts-tok"));
+        let reader = client.credentials_reader();
+        assert_eq!(reader().expect("reader").access_key_id, "ASIAIMDS123");
+
+        // Advance past the 300s Expiration and verify refusal of expired creds.
+        clock.advance(301);
+        assert!(matches!(client.current_credentials(), Err(Error::Auth(_))));
+        assert!(reader().is_err());
+
+        // Verify generic IMDSv2 path fetch (user-data).
+        let ud = futures_lite::future::block_on(fetch_imds_v2_path(
+            &http,
+            DEFAULT_IMDS_ENDPOINT,
+            "/latest/user-data",
+            DEFAULT_AWS_REQUEST_TIMEOUT,
+            DEFAULT_AWS_MAX_RESPONSE_BYTES,
+        ))
+        .expect("fetch user-data");
+        assert_eq!(ud, b"node_id=1,peers=10.0.0.1,10.0.0.2,10.0.0.3");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
     fn imds_v2_pod_identity_irsa_and_ssrf_guards_work() {
+        use std::sync::Mutex;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         let bad_cfg = AwsAuthConfig::new(AwsCredentialsBackend::ContainerFull {
             full_uri: String::from("http://evil.example.com/creds"),
             auth_token_file: None,
@@ -1309,12 +1540,19 @@ mod tests {
     fn aws_futures_preserve_send_when_http_is_send() {
         struct SendHttp;
         impl AuthHttpClient for SendHttp {
-            async fn send(&self, _req: AuthHttpRequest) -> std::result::Result<AuthHttpResponse, String> {
+            async fn send(
+                &self,
+                _req: AuthHttpRequest,
+            ) -> core::result::Result<AuthHttpResponse, String> {
                 Err(String::from("unused"))
             }
         }
         fn assert_send<F: Future + Send>(_: &F) {}
-        let fut = AwsCredentialsClient::connect(AwsAuthConfig::imds_v2(), SendHttp);
+        let fut = AwsCredentialsClient::connect_with_clock(
+            AwsAuthConfig::imds_v2(),
+            SendHttp,
+            MockClock::new(0),
+        );
         assert_send(&fut);
     }
 

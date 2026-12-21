@@ -6,10 +6,21 @@
 //! Verified byte-for-byte (**76 / 76**) against the official AWS CRT SigV4 test
 //! suite (`awslabs/aws-c-auth/tests/aws-signing-test-suite/v4`).
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 
-use std::collections::BTreeMap;
+extern crate alloc;
+
+use alloc::{
+    borrow::ToOwned,
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+#[cfg(feature = "std")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
@@ -300,6 +311,10 @@ pub fn unix_secs_to_amz_date(unix_secs: u64) -> (String, String) {
 }
 
 /// Returns the current UTC AWS SigV4 `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` timestamps.
+///
+/// Available when the `std` feature is enabled (on `#![no_std]` targets, pass
+/// your calibrated UTC Unix timestamp to [`unix_secs_to_amz_date`]).
+#[cfg(feature = "std")]
 #[must_use]
 pub fn utc_sigv4_timestamps() -> (String, String) {
     let secs = SystemTime::now()
