@@ -21,7 +21,7 @@ std = [
 ]
 
 [dependencies]
-cloud-auth-sigv4 = { path = "../cloud-auth-sigv4", version = "0.1.0", default-features = false }
+cloud-auth-sigv4 = { path = "../cloud-auth-sigv4", version = "0.2.0", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 spin = { version = "0.9", default-features = false, features = ["rwlock"] }
